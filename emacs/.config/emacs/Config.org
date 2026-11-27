@@ -1888,218 +1888,244 @@ properties export unchanged.
 (add-hook 'org-export-before-parsing-functions #'glz/org-typst-entries)
 #+end_src
 
-The CV and the cover letters keep every language in one file, English being
-the master.  A paragraph or list item is followed by its translations as a
-description list tagged with the language code:
-: - English bullet
-:   - de :: German translation
-:   - it :: Italian translation
-(=- de :: Term :: text= also translates the term of a =Term :: text= item).
-Headings take their translation from a =:DE:= / =:IT:= property, and any
-property =FOO_DE= overrides =FOO= in a German export; =:DATES:= get their
-month names and "present" translated.  Before a Typst export, this hook
-keeps only the language of =#+LANGUAGE= (default =en=): the master text is
-replaced by its translation and the translation lists are dropped, so an
-English export simply loses them.  Text with no translation for that
-language stays in English and is listed in =*Warnings*=.  It runs before
-=glz/org-typst-entries= (hook depth -10), so translated properties reach the
-entry layout.  Files without translation lists export unchanged.
-
-=M-x glz/org-typst-export-languages= (or =C-c C-e y a= in the export
-dispatcher) exports one PDF per language listed in
-=#+LANGUAGES= (e.g. =en de it=): the first keeps the =EXPORT_FILE_NAME=, the
-others get a =_de= / =_it= suffix.
+Translations (CV, cover letters).  The English text is the master; each
+translation sits right under the text it translates as a description item
+tagged with its language:
+#+begin_example
+,* Experience
+:PROPERTIES:
+:DE:       Berufserfahrung
+:END:
+- English bullet
+  - de :: Deutscher Punkt
+  - it :: Punto italiano
+A paragraph.
+- de :: Ein Absatz.
+#+end_example
+A heading's translation is its =:DE:= / =:IT:= property, and =:PROP_DE:=
+overrides =:PROP:=.  =:DATES:= without an override gets its month names and
+"present" translated from =glz/org-translation-words=.  Before parsing, the
+hook keeps the text of the export language (the last =#+LANGUAGE=) and drops
+the other translations, so plain =C-c C-e y p= exports the file's own
+language.  Text with no translation is exported in English and listed in
+=*Warnings*=.  Only files containing translation items are touched, and only
+paragraphs under a heading are checked (cover-letter paragraphs written
+directly in the letter's language need none).  It runs before
+=glz/org-typst-entries=, which then sees the translated properties.
+=glz/org-typst-export-languages= exports one PDF per language
+(=#+LANGUAGES:=, default all): =<name>.pdf= for English, =<name>_de.pdf= …
 #+begin_src emacs-lisp
-(defvar glz/org-translate-languages '("en" "de" "it")
-  "Language codes used as translation tags (\"- de :: …\").")
+(defvar glz/org-translation-master "en"
+  "Language of the untagged text in translated Org files.")
 
-(defvar glz/org-translate-language nil
-  "Language to export, overriding #+LANGUAGE when non-nil.
-Bound by `glz/org-typst-export-languages'.")
+(defvar glz/org-translation-languages '("de" "it")
+  "Languages whose `- <lang> :: …' items translate the text above them.")
 
-(defconst glz/org-translate-dates
-  '(("de" ("Jan" "Feb" "Mär" "Apr" "Mai" "Jun" "Jul" "Aug" "Sep" "Okt" "Nov" "Dez")
-     "heute")
-    ("it" ("gen" "feb" "mar" "apr" "mag" "giu" "lug" "ago" "set" "ott" "nov" "dic")
-     "oggi"))
-  "Month abbreviations and the word for \"present\" in :DATES:, per language.")
+(defvar glz/org-translation-words
+  '(("de" ("present" . "heute") ("Mar" . "Mär") ("May" . "Mai")
+          ("Oct" . "Okt") ("Dec" . "Dez"))
+    ("it" ("present" . "oggi") ("Jan" . "gen") ("Feb" . "feb") ("Mar" . "mar")
+          ("Apr" . "apr") ("May" . "mag") ("Jun" . "giu") ("Jul" . "lug")
+          ("Aug" . "ago") ("Sep" . "set") ("Oct" . "ott") ("Nov" . "nov")
+          ("Dec" . "dic")))
+  "Words translated in :DATES: values that have no :DATES_<LANG>: override.")
 
-(defun glz/org-translate--tag (item)
-  "Return (LANG . TERM) when ITEM is a translation item, else nil.
-Org reads \"- de :: Term :: text\" with the tag \"de :: Term\", so TERM is
-the translated term of a description item, or nil."
-  (when-let* ((tag (org-element-property :tag item))
-              (s (string-trim (org-element-interpret-data tag))))
-    (when (and (string-match "\\`\\([a-z][a-z]\\)\\(?:[ \t]+::[ \t]+\\(.+\\)\\)?\\'" s)
-               (member (match-string 1 s) glz/org-translate-languages))
-      (cons (match-string 1 s) (match-string 2 s)))))
+(defvar glz/org-translation-target nil
+  "Language to export to; nil means the last #+LANGUAGE of the buffer.")
 
-(defun glz/org-translate--list-p (el)
-  "Non-nil when EL is a plain list made only of translation items."
-  (and (eq (org-element-type el) 'plain-list)
-       (eq (org-element-property :type el) 'descriptive)
-       (seq-every-p #'glz/org-translate--tag (org-element-contents el))))
+(defun glz/org-translation--full-tag (item)
+  "Tag of description ITEM as a string, or nil.
+Org splits at the last \" :: \", so `- de :: Term :: text' has the tag
+\"de :: Term\"."
+  (when-let* ((tag (org-element-property :tag item)))
+    (string-trim (org-element-interpret-data tag))))
 
-(defun glz/org-translate--previous (el)
-  "Return the element right before EL in its parent, or nil."
-  (let ((prev nil))
-    (catch 'found
-      (dolist (sib (org-element-contents (org-element-property :parent el)))
-        (when (eq sib el) (throw 'found prev))
-        (setq prev sib)))))
+(defun glz/org-translation--tag (item)
+  "Tag of description ITEM up to its first \" :: \", or nil."
+  (when-let* ((tag (glz/org-translation--full-tag item)))
+    (car (split-string tag " :: "))))
 
-(defun glz/org-translate--text (beg end)
-  "Buffer text between BEG and END on one line."
-  (string-trim (replace-regexp-in-string
-                "[ \t\n]+" " " (buffer-substring-no-properties beg end))))
+(defun glz/org-translation--item-text (item)
+  "Translation carried by ITEM, with the term of `- de :: Term :: text'."
+  (let ((tag (glz/org-translation--full-tag item)))
+    (concat (when (string-match " :: " tag)
+              (concat (substring tag (match-end 0)) " :: "))
+            (glz/org-translation--text item))))
 
-(defun glz/org-translate--headlines (lang warn)
-  "Translate headline titles, properties and dates to LANG.
-Call WARN with a message for each untranslated heading."
-  (let ((suffix (concat "_" (upcase lang)))
-        (dates (cdr (assoc lang glz/org-translate-dates))))
-    (org-map-entries
-     (lambda ()
-       (dolist (p (org-entry-properties nil 'standard))
-         (when (string-suffix-p suffix (car p))
-           (org-entry-put nil (string-remove-suffix suffix (car p)) (cdr p))))
-       (when-let* ((d (and dates (org-entry-get nil "DATES"))))
-         (org-entry-put
-          nil "DATES"
-          (replace-regexp-in-string
-           "\\b\\(Jan\\|Feb\\|Mar\\|Apr\\|May\\|Jun\\|Jul\\|Aug\\|Sep\\|Oct\\|Nov\\|Dec\\|present\\)\\b"
-           (lambda (w)
-             (if (equal w "present") (cadr dates)
-               (nth (cl-position w '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul"
-                                     "Aug" "Sep" "Oct" "Nov" "Dec")
-                                 :test #'equal)
-                    (car dates))))
-           d t t)))
-       (let ((title (org-entry-get nil (upcase lang))))
-         (if title
-             (org-edit-headline title)
-           (funcall warn (format "heading \"%s\"" (org-get-heading t t t t)))))))))
+(defun glz/org-translation-list-p (element)
+  "Non-nil when ELEMENT is a list made only of `- <lang> :: …' items."
+  (and (eq (org-element-type element) 'plain-list)
+       (seq-every-p (lambda (item)
+                      (member (glz/org-translation--tag item)
+                              glz/org-translation-languages))
+                    (org-element-contents element))))
 
-(defun glz/org-translate (backend)
-  "Keep only the export language's text before a Typst export of BACKEND."
-  (when (org-export-derived-backend-p backend 'typst)
-    (when glz/org-translate-language
-      (goto-char (point-min))
-      (if (re-search-forward "^[ \t]*#\\+LANGUAGE:.*$" nil t)
-          (replace-match (concat "#+LANGUAGE: " glz/org-translate-language) t t)
-        (insert "#+LANGUAGE: " glz/org-translate-language "\n")))
-    (goto-char (point-min))
-    (when (re-search-forward
-           (format "^[ \t]*- %s ::" (regexp-opt glz/org-translate-languages)) nil t)
-      (let* ((lang (or glz/org-translate-language
-                       (cadr (assoc "LANGUAGE" (org-collect-keywords '("LANGUAGE"))))
-                       "en"))
-             (master (equal lang "en"))
-             (missing nil)
-             (warn (lambda (what) (push what missing))))
-        (unless master
-          (glz/org-translate--headlines lang warn))
-        (let* ((tree (org-element-parse-buffer))
-               (lists (org-element-map tree 'plain-list
-                        (lambda (l) (and (glz/org-translate--list-p l) l))))
-               (sources (mapcar #'glz/org-translate--previous lists)))
-          ;; Paragraphs that have no translation at all (not one of the
-          ;; translation items, not followed by a translation list).
-          (unless master
-            (org-element-map tree 'paragraph
-              (lambda (p)
-                (let ((text (replace-regexp-in-string
-                             "@@[a-z-]+:.*?@@" "" ; export snippets, e.g. #tr(…)
-                             (glz/org-translate--text
-                              (org-element-property :contents-begin p)
-                              (org-element-property :contents-end p)))))
-                  (unless (or (memq p sources)
-                              (string-match-p "\\\\\\\\" text) ; address blocks
-                              (< (length (split-string text)) 6)
-                              (let ((e p) found)
-                                (while (and (setq e (org-element-property :parent e))
-                                            (not found))
-                                  (setq found (and (eq (org-element-type e) 'item)
-                                                   (glz/org-translate--tag e))))
-                                found))
-                    (funcall warn (truncate-string-to-width text 70 nil nil "…")))))))
-          ;; Bottom-up, so each edit leaves the positions above it valid.
-          (dolist (l (sort lists (lambda (a b) (> (org-element-property :begin a)
-                                                  (org-element-property :begin b)))))
-            (let* ((src (glz/org-translate--previous l))
-                   (item (seq-find (lambda (i) (equal (car (glz/org-translate--tag i)) lang))
-                                   (org-element-contents l)))
-                   (term (and item (cdr (glz/org-translate--tag item))))
-                   (text (and item (org-element-property :contents-begin item)
-                              (glz/org-translate--text
-                               (org-element-property :contents-begin item)
-                               (org-element-property :contents-end item))))
-                   (end (save-excursion
-                          (goto-char (org-element-property :end l))
-                          (skip-chars-backward " \t\n")
-                          (line-beginning-position 2))))
-              (cond
-               ((or master (not text) (not (eq (org-element-type src) 'paragraph)))
-                (unless master
-                  (funcall warn (if (eq (org-element-type src) 'paragraph)
-                                    (truncate-string-to-width
-                                     (glz/org-translate--text
-                                      (org-element-property :contents-begin src)
-                                      (org-element-property :contents-end src))
-                                     70 nil nil "…")
-                                  "translation list without a paragraph before it")))
-                (delete-region (org-element-property :begin l) end))
-               (t
-                (let* ((parent (org-element-property :parent src))
-                       (start (org-element-property :begin src)))
-                  ;; Term of a "Term :: text" item: replace it as well.
-                  (when (and term (eq (org-element-type parent) 'item)
-                             (org-element-property :tag parent)
-                             (eq src (car (org-element-contents parent))))
-                    (save-excursion
-                      (goto-char (org-element-property :begin parent))
-                      (looking-at "[ \t]*\\(?:[-+*]\\|[0-9]+[.)]\\)[ \t]+\\(?:\\[[ X-]\\][ \t]+\\)?")
-                      (setq start (match-end 0)
-                            text (concat term " :: " text))))
-                  (delete-region start end)
-                  (goto-char start)
-                  (insert text "\n")))))))
-        (when missing
-          (display-warning
-           'glz/org-translate
-           (format "No %s translation, exported in English:\n  %s"
-                   lang (string-join (nreverse (delete-dups missing)) "\n  "))))))))
+(defun glz/org-translation--text (element)
+  "Contents of ELEMENT joined into one line."
+  (string-join (split-string (buffer-substring-no-properties
+                              (org-element-property :contents-begin element)
+                              (org-element-property :contents-end element)))
+               " "))
 
+(defun glz/org-translation--next (element)
+  "Element following ELEMENT inside the same parent, or nil."
+  (cadr (memq element (org-element-contents
+                       (org-element-property :parent element)))))
+
+(defun glz/org-translation--where (element)
+  "Outline path and start of the text of ELEMENT, for warnings."
+  (let ((para (if (eq (org-element-type element) 'item)
+                  (car (org-element-contents element))
+                element))
+        (h element)
+        path)
+    (while (setq h (org-element-lineage h '(headline)))
+      (push (org-element-property :raw-value h) path))
+    (string-join
+     (append path
+             (when (org-element-property :contents-begin para)
+               (list (format "\"%s\"" (truncate-string-to-width
+                                       (glz/org-translation--text para)
+                                       45 nil nil "…")))))
+     " › ")))
+
+(defun glz/org-translation--untranslated-p (element)
+  "Non-nil when item or paragraph ELEMENT should have, but lacks, a translation."
+  (let ((parent (org-element-property :parent element)))
+    (pcase (org-element-type element)
+      ('item (not (or (glz/org-translation-list-p parent)
+                      (seq-some #'glz/org-translation-list-p
+                                (org-element-contents element)))))
+      ('paragraph (and (not (org-element-lineage element '(item)))
+                       (org-element-lineage element '(headline))
+                       (not (glz/org-translation-list-p
+                             (glz/org-translation--next element))))))))
+
+(defun glz/org-translation--apply (list lang)
+  "Put LIST's item for LANG in place of the text above LIST, then drop LIST.
+With LANG nil only drop LIST.  Return a warning string when LANG is
+non-nil but LIST has no item for it."
+  (let* ((beg (org-element-property :begin list))
+         (end (org-element-property :end list))
+         (parent (org-element-property :parent list))
+         (owner (if (eq (org-element-type parent) 'item)
+                    parent
+                  (seq-find (lambda (e)
+                              (and (eq (org-element-type e) 'paragraph)
+                                   (= (org-element-property :end e) beg)))
+                            (org-element-contents parent))))
+         (item (and lang owner
+                    (seq-find (lambda (i)
+                                (equal (glz/org-translation--tag i) lang))
+                              (org-element-contents list))))
+         (blank (save-excursion
+                  (goto-char end)
+                  (skip-chars-backward " \t\n" beg)
+                  (forward-line 1)
+                  (buffer-substring (min (point) end) end)))
+         (warning (and lang (not item) owner
+                       (glz/org-translation--where owner))))
+    (if (not item)
+        (progn (delete-region beg end)
+               (goto-char beg)
+               (insert blank))
+      (let ((text (glz/org-translation--item-text item))
+            (start (if (eq (org-element-type owner) 'item)
+                       (save-excursion
+                         (goto-char (org-element-property :begin owner))
+                         (looking-at "[ \t]*\\S-+[ \t]+")
+                         (match-end 0))
+                     (org-element-property :begin owner))))
+        ;; A description item keeps its tag unless the translation gives one.
+        (when (and (eq (org-element-type owner) 'item)
+                   (org-element-property :tag owner)
+                   (not (string-match-p " :: " text)))
+          (setq text (concat (glz/org-translation--full-tag owner) " :: " text)))
+        (delete-region start end)
+        (goto-char start)
+        (insert text "\n" blank)))
+    warning))
+
+(defun glz/org-translation--entry (lang)
+  "Translate the title and properties of the entry at point into LANG.
+Return nil when the title has no translation."
+  (let* ((suffix (concat "_" (upcase lang)))
+         (props (org-entry-properties nil 'standard))
+         (dates (org-entry-get nil "DATES"))
+         (case-fold-search nil))
+    (when (and dates (not (assoc-string (concat "DATES" suffix) props t)))
+      (pcase-dolist (`(,from . ,to) (cdr (assoc lang glz/org-translation-words)))
+        (setq dates (replace-regexp-in-string
+                     (concat "\\b" (regexp-quote from) "\\b") to dates t t)))
+      (org-entry-put nil "DATES" dates))
+    (pcase-dolist (`(,prop . ,value) props)
+      (when (string-suffix-p suffix (upcase prop))
+        (org-entry-put nil (substring prop 0 (- (length suffix))) value)))
+    (when-let* ((title (org-entry-get nil (upcase lang))))
+      (org-edit-headline title)
+      t)))
+
+(defun glz/org-translate (_backend)
+  "Keep only the export language's text in a file with translation items."
+  (let* ((tree (org-element-parse-buffer))
+         (lists (org-element-map tree 'plain-list
+                  (lambda (l) (and (glz/org-translation-list-p l) l))))
+         (target (or glz/org-translation-target
+                     (car (last (cdr (assoc "LANGUAGE" (org-collect-keywords
+                                                         '("LANGUAGE"))))))
+                     glz/org-translation-master))
+         (lang (car (member target glz/org-translation-languages)))
+         missing)
+    (when lists
+      (when lang
+        (org-element-map tree '(item paragraph)
+          (lambda (el)
+            (when (glz/org-translation--untranslated-p el)
+              (push (glz/org-translation--where el) missing)))))
+      ;; Bottom-up, so the positions of the lists still to process hold.
+      (dolist (l (sort lists (lambda (a b) (> (org-element-property :begin a)
+                                              (org-element-property :begin b)))))
+        (when-let* ((warning (glz/org-translation--apply l lang)))
+          (push warning missing)))
+      (when lang
+        (let (entries)
+          (org-map-entries (lambda () (push (point-marker) entries)))
+          (dolist (m entries)
+            (goto-char m)
+            (unless (or (org-in-commented-heading-p)
+                        (glz/org-translation--entry lang))
+              (push (string-join (org-get-outline-path t) " › ") missing)))))
+      (when missing
+        (display-warning
+         'translation
+         (format "%d text(s) without a \"%s\" translation, exported in %s:\n  %s"
+                 (length missing) lang glz/org-translation-master
+                 (string-join (sort missing #'string<) "\n  ")))))
+    (when glz/org-translation-target
+      (goto-char (point-max))
+      (insert "\n#+LANGUAGE: " target "\n"))))
+
+;; Depth -10: before `glz/org-typst-entries' reads the properties.
 (add-hook 'org-export-before-parsing-functions #'glz/org-translate -10)
 
 (defun glz/org-typst-export-languages ()
-  "Export the current Org file to PDF once per language in #+LANGUAGES.
-The first language keeps the export file name, the others get a _<lang>
-suffix (Galletta_Paolo_CV.pdf, Galletta_Paolo_CV_de.pdf, …).  Always
-exports the whole file, whatever the region or narrowing."
+  "Export the current Org file to PDF once per language.
+Languages come from #+LANGUAGES (default: master plus translations); the
+master language keeps the export file name, the others get a _<lang> suffix."
   (interactive)
-  (let* ((mark-active nil)
-         (langs (split-string
-                 (or (cadr (assoc "LANGUAGES" (org-collect-keywords '("LANGUAGES"))))
-                     (user-error "No #+LANGUAGES keyword in this file"))))
-         (base (file-name-sans-extension (org-export-output-file-name ".typ")))
-         pdfs)
-    (save-restriction
-      (widen)
-      (dolist (lang langs)
-        (let ((glz/org-translate-language lang))
-          (push (org-typst-compile
-                 (org-export-to-file 'typst
-                     (concat base (if (eq lang (car langs)) "" (concat "_" lang)) ".typ")))
-                pdfs))))
-    (message "Exported %s" (string-join (nreverse pdfs) ", "))))
-
-;; Also in the export dispatcher, next to the plain Typst entries: C-c C-e y a.
-(with-eval-after-load 'ox-typst
-  (org-export-define-derived-backend 'typst-languages 'typst
-    :menu-entry
-    '(?y 1 ((?a "As PDF, every language in #+LANGUAGES"
-                (lambda (_a _s _v _b) (glz/org-typst-export-languages)))))))
+  (let ((base (file-name-sans-extension (org-export-output-file-name ".typ")))
+        (langs (or (split-string (or (cadr (assoc "LANGUAGES" (org-collect-keywords
+                                                                '("LANGUAGES"))))
+                                     ""))
+                   (cons glz/org-translation-master glz/org-translation-languages))))
+    (dolist (lang langs)
+      (let ((glz/org-translation-target lang))
+        (setq org-typst--file-paths nil)
+        (org-export-to-file 'typst
+            (if (equal lang glz/org-translation-master)
+                (concat base ".typ")
+              (format "%s_%s.typ" base lang))
+          nil nil nil nil nil #'org-typst-compile)))))
 #+end_src
 **** Keybindings
 Inside org buffers, in Meow normal state:
